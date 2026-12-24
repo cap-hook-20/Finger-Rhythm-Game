@@ -22,11 +22,11 @@ Detection_Confidence = 0.7
 Tracking_Confidence = 0.7
 
 # Smoothing Strength (Lower = smoother but slower, Higher = faster but more jittery)
-alpha = 0.35
+alpha = 0.45
 
 #Finger Press Thresholds (Lower = more sensitive, Higher = less sensitive)
-Press_Threshold = 0.28
-Release_Threshold = 0.38
+Press_Threshold = [0.486, 0.525, 0.565, 0.755]
+Release_Threshold = [0.518, 0.535, 0.613, 0.776]
 
 Finger_Names = ['Index', 'Middle', 'Ring', 'Pinky']
 Finger_Tips = [8, 12, 16, 20]
@@ -189,10 +189,10 @@ while True:
 
             if previous_states[i]:
                 
-                pressed_fingers[i] = relative_distance < Release_Threshold
+                pressed_fingers[i] = relative_distance < Release_Threshold[i]
                 
             else:
-                pressed_fingers[i] = relative_distance < Press_Threshold
+                pressed_fingers[i] = relative_distance < Press_Threshold[i]
                 
                 
             #Display Finger States.

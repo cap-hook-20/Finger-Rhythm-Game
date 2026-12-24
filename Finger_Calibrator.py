@@ -2,8 +2,75 @@ import cv2
 import mediapipe as mp
 import math
 import statistics
+import time 
 
-Alpha = 0.35
+class LowPassFilter:
+    def __init__(self):
+        self.previous_value = None
+        
+    def filter(self, value, alpha):
+        if self.previous_value is None:
+            self.previous_value = value
+            
+        else:
+            self.previous_value = (
+                alpha * value
+                + (1 - alpha) * self.previous_value
+            )
+        
+        return self.previous_value
+    
+class OneEuroFilter:
+    def __init__(self, min_cutoff=1.0, beta=0.02, d_cutoff=1.0):
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        
+        self.value_filter = LowPassFilter()
+        self.derivative_filter = LowPassFilter()
+        
+        self.previous_raw = None
+        self.previous_time = None
+        
+    def smoothing_alpha(self, cutoff, dt):
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+    
+    def filter(self, value, timestamp):
+        
+        if self.previous_time is None:
+            self.previous_time = timestamp
+            self.previous_raw = value
+            return self.value_filter.filter(value, 1.0)
+        
+        dt = max(timestamp - self.previous_time, 0.000001)
+        
+        derivative = (value - self.previous_raw)/dt
+        
+        derivative_alpha = self.smoothing_alpha(
+            self.d_cutoff, dt
+        )
+        
+        filtered_derivative = self.derivative_filter.filter(
+            derivative, derivative_alpha
+        )
+        
+        cutoff = (
+            self.min_cutoff
+            + self.beta * abs(filtered_derivative)
+        )
+        
+        value_alpha = self.smoothing_alpha(cutoff, dt)
+        filtered_value = self.value_filter.filter(
+            value, value_alpha
+        )
+        
+        self.previous_raw = value
+        self.previous_time = timestamp
+        
+        return filtered_value
+    
+Alpha = 0.40
 Sample_Count = 60
 
 Finger_Names = ['Index', 'Middle', 'Ring', 'Pinky']
@@ -24,7 +91,7 @@ cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
 if not cap.isOpened():
     raise RuntimeError("Could not open webcam.")
 
-smoothed_points = None
+filters = None
 selected_finger = 0
 
 open_samples = [[] for _ in range(4)]
@@ -65,30 +132,29 @@ while True:
         
         raw_points = hand.landmark
         
-        if smoothed_points is None:
-            
-            smoothed_points = [
-                [p.x, p.y, p.z]
-                for p in raw_points
+        if filters is None:
+            filters = [
+                [
+                    OneEuroFilter(
+                        min_cutoff=1.0,
+                        beta=0.6,
+                        d_cutoff=1.0
+                    )
+                    for _ in range(3)
+                ]
+                for _ in range(21)
             ]
-        else:
+            
+        timestamp = time.perf_counter()
         
-            for i, p in enumerate(raw_points):
-                
-                smoothed_points[i][0] = (
-                    Alpha * p.x
-                    + (1 - Alpha) * smoothed_points[i][0]       
-                )
-                smoothed_points[i][1] = (
-                    Alpha * p.y
-                    + (1 - Alpha) * smoothed_points[i][1]       
-                )
-                smoothed_points[i][2] = (
-                    Alpha * p.z
-                    + (1 - Alpha) * smoothed_points[i][2]       
-                )
-                
-        points = smoothed_points
+        points = [
+            [
+                filters[i][j].filter(value, timestamp)
+                for j, value in enumerate((p.x, p.y, p.z))
+            ]
+            for i, p in enumerate(raw_points)
+        ]
+
         
         palm_width = math.dist(points[5], points[17])
         
@@ -108,7 +174,7 @@ while True:
                 
     else:
             
-        smoothed_points = None
+        filters = None
             
     if distances is not None and recording_mode is not None:
         
