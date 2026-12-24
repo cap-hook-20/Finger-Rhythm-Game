@@ -19,7 +19,6 @@ class LowPassFilter:
             )
         
         return self.previous_value
-    
 class OneEuroFilter:
     def __init__(self, min_cutoff=1.0, beta=0.02, d_cutoff=1.0):
         self.min_cutoff = min_cutoff
@@ -69,12 +68,43 @@ class OneEuroFilter:
         self.previous_time = timestamp
         
         return filtered_value
+
+def calculate_angle(a, b, c):
     
+    # Vectors from the middle point.
+    ba = [a[i] - b[i] for i in range(3)] 
+    bc = [c[i] - b[i] for i in range(3)]
+    
+    # Dot Product.
+    dot_product = sum(
+        ba[i] * bc[i] for i in range(3)
+    )
+    
+    #Vector magnitudes.
+    magnitude_ba = math.sqrt(sum(x*x for x in ba))
+    magnitude_bc = math.sqrt(sum(x*x for x in bc))
+    
+    if magnitude_ba == 0 or magnitude_bc == 0:
+        return 0
+    
+    cosine = dot_product / (magnitude_ba * magnitude_bc)
+    
+    #keep cosine in valid range:
+    cosine = max(-1, min(1, cosine))
+    
+    return math.degrees(math.acos(cosine))
+
 Alpha = 0.40
 Sample_Count = 60
 
 Finger_Names = ['Index', 'Middle', 'Ring', 'Pinky']
 Finger_Tips = [8, 12, 16, 20]
+Finger_Joints = [
+    (5, 6, 7),      #Index
+    (9, 10, 11),    #Middle
+    (13, 14, 15),   #Ring
+    (17, 18, 19)    #Pinky
+]
 
 mp_hands = mp.solutions.hands
 mp_draw = mp.solutions.drawing_utils
@@ -163,7 +193,9 @@ while True:
             thumb = points[4]
             
             distances = []
+            angles = []
             
+            #Fingertip distances
             for tip_index in Finger_Tips:
                 
                 finger = points[tip_index]
@@ -171,11 +203,57 @@ while True:
                 distance = math.dist(thumb, finger)
                 
                 distances.append(distance/palm_width)
+            
+            #Joint angles.
+            for joint_indices in Finger_Joints:
                 
+                a, b, c = [
+                    points[index] for index in joint_indices
+                ]
+                
+                angle = calculate_angle(a, b, c)
+                angles.append(angle)
+                
+    
     else:
-            
+        
         filters = None
+        
+    cv2.putText(
+        display_frame,
+        f"Selected: {Finger_Names[selected_finger]}",
+        (10,30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 255, 255),
+        2
+    )    
+    
+    if distances is not None:
+        
+        for i in range(4):
             
+            cv2.putText(
+                display_frame,
+                f"{Finger_Names[i]} Distance: {distances[i]:.3f}",
+                (10, 70 + i*40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (0, 255, 0),
+                2
+            )
+
+            cv2.putText(
+                display_frame,
+                f"{Finger_Names[i]} Angle: {angles[i]:.1f}",
+                (330, 70 + i * 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (0, 255, 255),
+                2
+            )
+        
+        
     if distances is not None and recording_mode is not None:
         
         if recording_mode == 'open':

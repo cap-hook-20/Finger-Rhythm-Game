@@ -22,7 +22,7 @@ Detection_Confidence = 0.7
 Tracking_Confidence = 0.7
 
 # Smoothing Strength (Lower = smoother but slower, Higher = faster but more jittery)
-alpha = 0.45
+alpha = 0.40
 
 #Finger Press Thresholds (Lower = more sensitive, Higher = less sensitive)
 Press_Threshold = [0.486, 0.525, 0.565, 0.755]
@@ -178,7 +178,7 @@ while True:
             finger = points[tip_index]
             
             #Calculate 3D distance between thumb and fingertip.
-            distance = math.dist(thumb, finger)
+            distance = math.dist(thumb[:2], finger[:2])
             
             #Normalize distance to palm width.
             relative_distance = distance / palm_width
