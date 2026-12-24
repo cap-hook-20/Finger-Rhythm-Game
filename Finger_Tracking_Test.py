@@ -246,7 +246,13 @@ while True:
         "Finger Tracking", cv2.WND_PROP_VISIBLE
     ) < 1:
         break
+
+
+#CLEANUP 
+#=========================
     
 cap.release()
 cv2.destroyAllWindows()
-hands.close()            
+hands.close()
+
+print("Program Closed.")         
