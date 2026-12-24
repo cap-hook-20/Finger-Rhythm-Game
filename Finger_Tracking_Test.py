@@ -25,8 +25,8 @@ Tracking_Confidence = 0.7
 alpha = 0.40
 
 #Finger Press Thresholds (Lower = more sensitive, Higher = less sensitive)
-Press_Threshold = [0.486, 0.525, 0.565, 0.755]
-Release_Threshold = [0.518, 0.535, 0.613, 0.776]
+Press_Threshold = [0.548, 0.510, 0.436, 0.563]
+Release_Threshold = [0.605, 0.573, 0.508, 0.629]
 
 Finger_Names = ['Index', 'Middle', 'Ring', 'Pinky']
 Finger_Tips = [8, 12, 16, 20]
