@@ -1,11 +1,12 @@
 import os
-import csv
+import json
+import math
+import random
+import statistics
+import time
 import cv2
 import mediapipe as mp
-import math
-import statistics
-import time 
-import random
+import numpy as np
 
 class LowPassFilter:
     def __init__(self):
@@ -22,6 +23,7 @@ class LowPassFilter:
             )
         
         return self.previous_value
+
 class OneEuroFilter:
     def __init__(self, min_cutoff=1.0, beta=0.02, d_cutoff=1.0):
         self.min_cutoff = min_cutoff
@@ -98,681 +100,270 @@ def calculate_angle(a, b, c):
     
     return math.degrees(math.acos(cosine))
 
+#SETTINGS
 
-#GAME AND TRACKING SETTINGS
+NAMES = ['Index', 'Middle', 'Ring', 'Pinky']
+TIPS = [8, 12, 16, 20]
+JOINTS = [(5, 6, 7), (9, 10, 11), (13, 14, 15), (17, 18, 19)]
+COLOURS = [(90, 90, 255), (255, 170, 60), (230, 110, 200), (120, 220, 90)]  # BGR
 
-Finger_Names = ['Index', 'Middle', 'Ring', 'Pinky']
-Finger_Tips = [8, 12, 16, 20]
-
-Finger_Joints = [
-    (5, 6, 7),      # Index
-    (9, 10, 11),    # Middle
-    (13, 14, 15),   # Ring
-    (17, 18, 19)    # Pinky
-]
-Finger_Colours = [
-    (0, 0, 255),    # Index  | Red
-    (255, 0, 0),    # Middle | Blue
-    (255, 0, 255),  # Ring   | Purple
-    (0, 200, 0),    # Pinky  | Green
-]
-
-#CALIBRATION MEASUREMENTS 
-press_thresholds = [1.033, 1.474, 1.067, 1.329]
-release_thresholds = [1.253, 1.831, 1.284, 1.700]
-
-#Game settings
-game_mode = True
-debug_mode = False
-
-score = 0 
-streak = 0
-
-target_finger = random.randrange(4)
-
-previous_states = [False] * 4
-pressed_fingers = [False] * 4
-
-filters = None
-
-Alpha = 0.40
-Sample_Count = 60
-
-selected_finger = 0
-
-open_samples = [[] for _ in range(4)]
-touch_samples = [[] for _ in range(4)]
-open_angle_samples = [[] for _ in range(4)]
-touch_angle_samples = [[] for _ in range(4)]
-
-recording_mode = None
-sample_count = 0
-
-thresholds = [None] * 4
-
-movement_samples = []
-movement_recording = False
-movement_start_time = None
-
-movement_filename = "finger_movement_data.csv"
+MIN_CUTOFF = 1.5 #+ if laggy when slow, - if jittery
+BETA = 15.0      #+ if fast taps still lag
+PRESS_AT = 0.35  #0 = touching 1= open
+RELEASE_AT = 0.55
+SAMPLES = 40
+WIDTH, HEIGHT, PANEL = 960, 720, 150
+WINDOW = "Finger Tracking Game"
+CAL_FILE = "calibration.json"
+FONT = cv2.FONT_HERSHEY_DUPLEX
+WHITE, GREY, DARK = (245, 245, 245), (150, 150, 150), (32, 26, 24)
 
 
+def load_calibration():
+    try:
+        with open(CAL_FILE) as f:
+            data = json.load(f)
+        return data["open"], data["touch"]
+    except (OSError, ValueError, KeyError):
+        return None
 
-#Mediapipe Initialisation
+def closeness(distance, opened, touched):
+    return (opened - distance) / max(opened - touched, 1e-6)
 
-mp_hands = mp.solutions.hands
-hands = mp_hands.Hands(
-    max_num_hands=1,
-    min_detection_confidence=0.7,
-    min_tracking_confidence=0.7
-)
-cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-if not cap.isOpened():
-    raise RuntimeError("Could not open webcam.")
+def update_press(active, distances, calibration):
+    opened, touched = calibration
+    scores = [closeness(distances[i], opened[i], touched[i]) for i in range(4)]
+    if active is not None:
+        if scores[active] > 1 - RELEASE_AT:
+            return active, None
+        active = None
+    best = max(range(4), key=lambda i: scores[i])
+    if scores[best] >= 1 - PRESS_AT:
+        return best, best
+    return active, None
 
-#Coloured Hand Skeleton
-def draw_hand(display_frame, points):
-    
-    height, width = display_frame.shape[:2]
-    pixel_points = []
-    for point in points:
-        x = int(point[0] * width)
-        y = int(point[1] * height)
+def text(img, msg, x, y, scale=0.6, colour=WHITE, centre=False):
+    if centre:
+        x -= cv2.getTextSize(msg, FONT, scale, 1)[0][0] // 2 
+    cv2.putText(img, msg, (x, y), FONT, scale, colour, 1, cv2.LINE_AA)
 
-        pixel_points.append((x, y))
-        
-    neutral_connections = [
-        (0, 1), (1, 2), (2, 3), (3, 4),
-        (0, 5), (5, 9), (9, 13), (13, 17),
-        (17, 0)
-    ]
-    for start, end in neutral_connections:
-        
-        cv2.line(
-            display_frame,
-            pixel_points[start],
-            pixel_points[end],
-            (190, 190, 190),
-            2
+def card(img, x, y, w, h, colour=DARK, alpha=0.75, radius=16):
+    roi = img[y:y + h, x:x + w]
+    layer = roi.copy()
+    r = radius
+    cv2.rectangle(layer, (r, 0), (w - r, h), colour, -1 )
+    cv2.rectangle(layer, (0, r), (w, h - r), colour, -1 )
+    for cx in (r, w -r):
+        for cy in (r, h - r):
+            cv2.circle(layer, (cx, cy), r, colour, -1, cv2.LINE_AA)
+    cv2.addWeighted(layer, alpha, roi, 1 - alpha, 0, roi)
+
+def draw_hand(img, points, target):
+    px = [(int(p.x * WIDTH), int(p.y * HEIGHT)) for p in points]
+    for a, b in mp.solutions.hands.HAND_CONNECTIONS:
+        cv2.line(img, px[a], px[b], (210, 210, 210), 2, cv2.LINE_AA)
+    cv2.circle(img, px[4], 11, WHITE, -1, cv2.LINE_AA)
+    for i, tip in enumerate(TIPS):
+        cv2.circle(img, px[tip], 11, COLOURS[i], -1, cv2.LINE_AA)
+        if i == target:
+            cv2.circle(img, px[tip], 22, COLOURS[i], 3, cv2.LINE_AA)
+
+def draw_lanes(canvas, levels, target, active):
+    w = WIDTH // 4
+    for i in range(4):
+        x, y = i * w + 10, HEIGHT + 12
+        lit = i == target
+        card(
+            canvas, x, y, w -20,
+            PANEL - 24, 
+            COLOURS[i] if lit else (60, 52, 48),
+            0.9
         )
-        
-    finger_connections = [
-        [(5, 6), (6, 7), (7, 8)],
-        [(9, 10), (10, 11), (11, 12)],
-        [(13, 14), (14, 15), (15, 16)],
-        [(17, 18), (18, 19), (19, 20)]
-    ]
-    
-    for i, connections in enumerate(finger_connections):
-        
-        colour = Finger_Colours[i]
-        for start, end in connections:
-            
-            cv2.line(
-                display_frame,
-                pixel_points[start],
-                pixel_points[end],
-                colour,
-                3
+        text(
+            canvas, NAMES[i].upper(),
+            x + (w - 20) // 2,
+            y + 45, 0.8, WHITE, True
+        )
+        status = "PRESSED" if i == active else ("TAP!" if lit else "")
+        text(
+            canvas, status,
+            x + (w - 20) // 2,
+            y + 80, 0.6, WHITE, True
+        )
+        cv2.rectangle(
+            canvas, (x + 18, y + 98), (x + w - 38, y + 108),
+            DARK, -1
+        )
+        if fill := int((w - 56) * min(max(levels[i], 0), 1)):
+            cv2.rectangle(
+                canvas, (x + 18, y + 98), (x + 18 + fill, y + 108),
+                WHITE, -1
             )
-            
-    for i, position in enumerate(pixel_points):
-        
-        colour = (210, 210, 210)
-        
-        if i in Finger_Tips:
-            
-            finger_index = Finger_Tips.index(i)
-            colour = Finger_Colours[finger_index]
-            
-        cv2.circle(
-            display_frame,
-            position,
-            5,
-            colour,
-            -1
-        )
-        
-        
-def draw_game(display_frame):
+
+def calibration_steps():
+    return [None] + list(range(4))
+
+def main():
+    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap.set(cv2.CAP_PROP_FPS, 30)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if not cap.isOpened():
+        raise RuntimeError("Could not open webcam.")
     
-    height, width = display_frame.shape[:2]
-    
-    #Score
-    cv2.putText(
-        display_frame,
-        f"SCORE: {score}",
-        (20, 40),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.9,
-        (255, 255, 255),
-        2
+    hands = mp.solutions.hands.Hands(
+        max_num_hands=1, model_complexity=0,
+        min_detection_confidence=0.6, min_tracking_confidence=0.5
     )
     
-    #Streak
+    calibration = load_calibration()
+    steps = [] if calibration else calibration_steps()
+    samples, opened, touched = [], [], []
+    wait_until = None
     
-    cv2.putText(
-        display_frame,
-        f"STREAK: {streak}",
-        (20, 75),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
-        (200, 200, 200),
-        2
-    )
-
-    colour = Finger_Colours[target_finger]
-    box_size = 145
-    box_x = width - box_size - 35
-    box_y = 35
-
-    cv2.rectangle(
-        display_frame,
-        (box_x, box_y),
-        (box_x + box_size, box_y + box_size),
-        colour,
-        -1
-    )
-
-
-try:
+    score = streak = best_streak = 0
+    target = random.randrange(4)
+    active = filters = None
+    lost = 0
+    flash_until, flash_colour = 0, WHITE
+    debug = False
+    fps, last = 30.0, time.perf_counter()
     
-    while True:
-        
-        success, frame = cap.read()
-        
-        if not success:
-            print("Failed to capture webcam frame.")
-            break
-        
-        frame = cv2.flip(frame, 1)
-        
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        
-        results = hands.process(rgb)
-        
-        display_frame = frame.copy()
-        display_frame[:] = 0
-        height, width = display_frame.shape[:2]
-        
-        distances = None
-        angles = None
-        
-        #HAND TRACKING
-        
-        if results.multi_hand_landmarks:
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                print("Failed to capture webcam frame.")
+                break
+            now = time.perf_counter()
+            fps = 0.9 * fps + 0.1 / max(now - last, 1e-6)
+            last = now
             
-            hand = results.multi_hand_landmarks[0]
-            raw_points = hand.landmark
+            frame = cv2.flip(frame, 1)
+            aspect = frame.shape[1] / frame.shape[0]
+            results = hands.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             
-            if filters is None:
-                
-                filters = [
-                    [
-                        OneEuroFilter(
-                            min_cutoff=1.0,
-                            beta=0.6,
-                            d_cutoff=1.0
-                        )
-                        for _ in range(3)
-                    ]
-                    for _ in range(21)
-                ]
-                
-            timestamp = time.perf_counter()
+            canvas = np.full((HEIGHT + PANEL, WIDTH, 3), DARK, np.uint8)
+            canvas[:HEIGHT] = (cv2.resize(frame, (WIDTH, HEIGHT)) * 0.45).astype(np.uint8)
             
-            points = [
-                [
-                    filters[i][j].filter(value, timestamp)
-                    for j, value in enumerate((p.x, p.y, p.z))
-                ]
-                for i, p in enumerate(raw_points)
-            ]
-
-            #Draw the skelton
-            draw_hand(display_frame, points)
+            distances = angles = None
+            if results.multi_hand_landmarks:
+                lost = 0
+                raw = results.multi_hand_landmarks[0].landmark
+                if filters is None:
+                    filters = [[OneEuroFilter(MIN_CUTOFF, BETA) for _ in range(3)] for _ in range(21)]
+                
+                points = [[filters[i][j].filter(v, now) for j, v in 
+                           enumerate((p.x * aspect, p.y, p.z * aspect))]
+                        for i, p in enumerate(raw)]
+                
+                draw_hand(canvas, raw, None if steps else target)
+                palm = math.dist(points[5], points[17])
+                if palm > 0.001:
+                    distances = [math.dist(points[4], points[t]) / palm for t in TIPS]
+                    angles = [calculate_angle(*(points[k] for k in j)) for j in JOINTS]
+                    
+            else:
+                lost += 1
+                if lost > 5:
+                    filters = active = None
             
-            palm_width = math.dist(points[5], points[17])
-
-            if palm_width > 0.001:
-                
-                thumb = points[4]
-                
-                distances = []
-                angles = []
-                
-                #Fingertip distances
-                for tip_index in Finger_Tips:
-                    
-                    finger = points[tip_index]
-                    
-                    distance = math.dist(thumb, finger)
-                    
-                    distances.append(distance/palm_width)
-                
-                #Joint angles.
-                for joint_indices in Finger_Joints:
-                    
-                    a, b, c = [
-                        points[index] for index in joint_indices
-                    ]
-                    
-                    angle = calculate_angle(a, b, c)
-                    angles.append(angle)
-                    
-        
-        else:
-            
-            filters = None
-            
-            previous_states = [False] * 4
-            pressed_fingers = [False] * 4
-            
-        
-        #Finger Press Detection
-        
-        if distances is not None:
-            
-            for i in range(4):
-                
-                if previous_states[i]:
-                    
-                    pressed_fingers[i] = (
-                        distances[i] < release_thresholds[i]
-                    )
-                
-                else:
-                    
-                    pressed_fingers[i] = (
-                        distances[i] < press_thresholds[i]
-                    )
-                    
-                if (
-                    pressed_fingers[i]
-                    and not previous_states[i]
-                ):
-                    
-                    if game_mode:
-                        
-                        if i == target_finger:
+            levels = [0, 0, 0, 0,]
+            if steps:
+                finger = steps[0]
+                prompt = ("Hold your hand open" if finger is None 
+                        else f"Touch thumb to {NAMES[finger]} and hold")
+                ready = wait_until is not None and now >= wait_until
+                if ready and distances:
+                    samples.append(distances)
+                card(canvas, 130, 30, 700, 130)
+                text(canvas, prompt, WIDTH // 2, 80, 1.0,
+                    WHITE if finger is None else COLOURS[finger], True)
+                status = (f"Recording {100 * len(samples)// SAMPLES}%" if ready
+                        else "Get ready..." if wait_until is not None
+                        else "Get in position, then press SPACE")
+                if not distances:
+                    status = "Show your hand to the camera"
+                text(canvas, status, WIDTH // 2, 130, 0.7, GREY, True)
+                if len(samples) >= SAMPLES:
+                    medians = [statistics.median(c) for c in zip(*samples)]
+                    if finger is None:
+                        opened, touched = medians, []
+                    else:
+                        touched.append(medians[finger])
+                    steps.pop(0)
+                    samples = []
+                    wait_until = None
+                    if not steps:
+                        if all(o - t > 0.15 for o, t in zip(opened, touched)):
+                            calibration = (opened, touched)
+                            with open(CAL_FILE, "w") as f:
+                                json.dump({"open": opened, "touch": touched}, f)
+                        else:
+                            print("Open and touch too similar, trying again.")
+                            steps = calibration_steps()
                             
+            elif calibration:
+                if distances:
+                    levels = [closeness(distances[i], calibration[0][i], calibration[1][i])
+                            for i in range(4)]
+                    active, pressed = update_press(active, distances, calibration)
+                    if pressed is not None:
+                        if pressed == target:
                             score += 10
                             streak += 1
-                            
-                            print(
-                                f"Correct! {Finger_Names[i]} | "
-                                f"Score: {score}"
-                            )
-                            
-                            target_finger = random.randrange(4)
-                            
+                            best_streak = max(best_streak, streak)
+                            flash_colour = COLOURS[target]
+                            target = random.choice([i for i in range(4) if i != target])
                         else:
-                            
-                            streak = 0
-                            
-                            print(
-                                f"Incorrect! Press the "
-                                f"{Finger_Names[target_finger]} finger."
-                            )
-                            
-                previous_states[i] = pressed_fingers[i]
-        
-        #Calibration Recording
-        
-        if (
-            not game_mode
-            and distances is not None
-            and recording_mode is not None
-        ):
-            
-            if recording_mode == "open":
+                            streak = 0 
+                            flash_colour = (40, 40, 220)
+                        flash_until = now + 0.15
+                    
+                card(canvas, 20, 20, 210, 100)
+                text(canvas, "SCORE", 38, 50, 0.5, GREY)
+                text(canvas, str(score), 38, 100, 1.4)
+                card(canvas, WIDTH - 230, 20, 210, 100)
+                text(canvas, "STREAK", WIDTH - 212, 50, 0.5, GREY)
+                text(canvas, str(streak), WIDTH - 212, 100, 1.4)
+                text(canvas, f"best {best_streak}", WIDTH - 115, 100, 0.5, GREY)
+                if distances is None:
+                    text(canvas, "Show your hand", WIDTH // 2, HEIGHT // 2, 1.0, WHITE, True)
+                if now < flash_until:
+                    cv2.rectangle(canvas, (0, 0), (WIDTH - 1, HEIGHT - 1), flash_colour, 14)
                 
-                touch_samples[selected_finger].append(
-                    distances[selected_finger]
-                )
+            draw_lanes(canvas, levels, None if steps else target, active)
+            
+            if debug: 
+                text(canvas, f"FPS {fps:.0f}", 30, 155)
+                if distances:
+                    for i in range(4):
+                        text(canvas, f"{NAMES[i]}  D {distances[i]:.2f}  A {angles[i]:.0f}",
+                             30, 185 + i * 28, 0.55, COLOURS[i])
+            hint = "R Recalibrate   D Debug   ESC Quit"
+            text(canvas, hint, WIDTH // 2, HEIGHT - 16, 0.5, GREY, True)
+            cv2.imshow(WINDOW, canvas)
+            
+            key = cv2.waitKey(1) & 0xFF
+            if ord("A") <= key <= ord("Z"):
+                key += 32
+            if key == 27 or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                break
+            if key == ord("d"):
+                debug = not debug
+            elif key == ord("r"):
+                steps, samples, active = calibration_steps(), [], None
+                wait_until = None
+            elif key == ord(" ") and steps and wait_until is None:
+                wait_until = now + 1
                 
-                touch_angle_samples[selected_finger].append(
-                    angles[selected_finger]
-                )
-                
-            sample_count += 1
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        hands.close()
+
+if __name__ == "__main__":
+    main()
             
-            if sample_count >= Sample_Count:
-                
-                print(
-                    f"{Finger_Names[selected_finger]}"
-                    f"{recording_mode} recording complete."
-                )
-                
-                recording_mode = None
-                sample_count = 0
-        
-        #Movement Recording
-        
-        if (
-            movement_recording
-            and distances is not None
-            and angles is not None
-        ):
-            
-            timestamp = time.perf_counter() - movement_start_time
-            
-            sample = [timestamp]
-            
-            for i in range(4):
-                
-                sample.append(distances[i])
-                sample.append(angles[i])
-            
-            movement_samples.append(sample)
-            
-        
-        #Display game or calibrator
-        
-        if game_mode:
-            
-            draw_game(display_frame)
-            
-        else:
-            
-            cv2.putText(
-                display_frame,
-                f"Selected: {Finger_Names[selected_finger]}",
-                (10, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (255, 255, 255),
-                2
-            )
-            
-            cv2.putText(
-                display_frame,
-                "CALIBRATION MODE",
-                (10, 65),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (255, 255, 255),
-                2
-            )
-        
-        if debug_mode:
-            
-            cv2.putText(
-                display_frame,
-                "DEBUG: ON",
-                (10, 110),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (0, 255, 255),
-                2   
-            )
-            
-            if distances is not None:
-                
-                for i in range(4):
-                    
-                    y = 155 + i * 65
-                    
-                    colour = Finger_Colours[i]
-                    
-                    cv2.putText(
-                        display_frame,
-                        (
-                            f"{Finger_Names[i]}  "
-                            f"D: {distances[i]:.3f}  "
-                            f"A: {angles[i]:.1f}"
-                        ),
-                        (10, y),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.52,
-                        colour,
-                        2
-                    )
-                    
-                    state_text = (
-                        "Pressed"
-                        if pressed_fingers[i]
-                        else "Open"
-                    )
-                    
-                    cv2.putText(
-                        display_frame,
-                        state_text,
-                        (width - 150, y),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.5,
-                        colour,
-                        2
-                    )
-        
-        if not game_mode:
-            
-            cv2.putText(
-                display_frame,
-                "1-4: Select | O: Open | T: Touch | C: Calculate",
-                (10, display_frame.shape[0] - 55),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (255, 255, 255),
-                1
-            )
-            
-            cv2.putText(
-                display_frame,
-                "M: Movement Recording | G: Game",
-                (10, display_frame.shape[0] - 25),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (255, 255, 255),
-                1
-            )
-            
-        else:
-            
-            cv2.putText(
-                display_frame,
-                "G: Calibration | F1: Debug | ESC: Quit",
-                (10, display_frame.shape[0] - 25),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (180, 180, 180),
-                1
-            )
-        
-        cv2.imshow("Finger Rhythm Game", display_frame)
-        
-        #Keyboard Input
-        
-        key = cv2.waitKeyEx(1)
-        
-        if key == 27 or cv2.getWindowProperty(
-            "Finger Rhythm Game", cv2.WND_PROP_VISIBLE
-        ) < 1:
-            break
-        
-        if key == 7340032:
-            
-            debug_mode = not debug_mode
-            
-            print(
-                f"Debug mode: "
-                f"{'ON' if debug_mode else 'OFF'}"
-            )
-            
-        key_char = key & 0xFF
-        
-        if key_char == ord("g"):
-            game_mode = not game_mode
-            
-            previous_states = [False] * 4
-            pressed_fingers = [False] * 4
-            
-            print(
-                f"{'GAMEPLAY' if game_mode else 'CALIBRATION'} MODE"
-            )
-            
-        #Calibration Controls 
-        
-        if not game_mode:
-            
-            if key_char in [
-                ord("1"), ord("2"), ord("3"), ord("4")
-            ]:
-                
-                selected_finger = int(chr(key_char)) - 1
-                
-            elif key_char == ord("o") and recording_mode is None:
-                
-                open_samples[selected_finger] = []
-                open_angle_samples[selected_finger] = []
-                
-                recording_mode = "open"
-                sample_count = 0
-                
-                print(
-                    f"Recording OPEN: "
-                    f"{Finger_Names[selected_finger]}" 
-                )
-            elif key_char == ord("t") and recording_mode is None:
-                
-                touch_samples[selected_finger] = []
-                touch_angle_samples[selected_finger] = []
-                
-                recording_mode = "touch"
-                sample_count = 0
-                
-                print(
-                    f"Recording TOUCH: "
-                    f"{Finger_Names[selected_finger]}"  
-                )
-            elif key_char == ord("c"):
-                print(
-                    "\nCalibration Results\n"
-                )
-                
-                for i in range(4):
-                    if (
-                        not open_samples[i]
-                        or not touch_samples[i]
-                        or not open_angle_samples[i]
-                        or not touch_angle_samples[i]
-                    ):
-                        print(
-                            f"{Finger_Names[i]: }"
-                            "Missing Measurements"
-                        )
-                        
-                        continue
-                    
-                    open_median = statistics.median(
-                        open_samples[i]
-                    )
-                    touch_median = statistics.median(
-                        touch_samples[i]
-                    )
-                    open_angle_median = statistics.median(
-                        open_angle_samples[i]
-                    )
-                    touch_angle_median = statistics.median(
-                        touch_angle_samples[i]
-                    )
-                    if touch_median >= open_median:
-                        
-                        print(
-                            f"{Finger_Names[i]}: "
-                            "Measurements overlap or are reversed."
-                        )
-                        continue
-                    
-                    gap = open_median - touch_median
-                    
-                    press_threshold = (
-                        touch_median + open_median
-                    ) / 2
-                    
-                    release_threshold = (
-                        press_threshold + gap * 0.2
-                    )
-                    
-                    thresholds[i] = (
-                        press_threshold,
-                        release_threshold
-                    )
-                    
-                    press_thresholds[i] = press_threshold
-                    release_thresholds[i] = release_threshold
-                    
-                    print(f"\n{Finger_Names[i]}:")
-                    print(f" Open median:   {open_median:.3f}")
-                    print(f" Touch median:  {touch_median:.3f}")
-                    print(f" Press:         {press_threshold:.3f}")
-                    print(f" Release:       {release_threshold:.3f}")
-                    print(f" Open angle:    {open_angle_median:.3f}")
-                    print(f" Touch angle:   {touch_angle_median:.3f}")
-                    
-                print("\n==========================\n")
-                
-            elif key_char == ord("m"):
-                
-                if not movement_recording:
-                    
-                    movement_samples = []
-                    movement_start_time = time.perf_counter()
-                    movement_recording = True
-                    
-                    print(
-                        f"Started movement recording: "
-                        f"{Finger_Names[selected_finger]}"
-                    )
-                    
-                else:
-                    
-                    movement_recording = False
-                    file_exists = os.path.exists(
-                        movement_filename
-                    )
-                    
-                    with open(
-                        movement_filename,
-                        "a",
-                        newline=""
-                    ) as file:
-                        
-                        writer = csv.writer(file)
-                        
-                        if not file_exists:
-                            
-                            writer.writerow([
-                                "Finger",
-                                "Time",
-                                "Index_Distance",
-                                "Index_Angle",
-                                "Middle_Distance",
-                                "Middle_Angle",
-                                "Ring_Distance",
-                                "Ring_Angle",
-                                "Pinky_Distance",
-                                "Pinky_Angle"
-                            ])
-                            
-                        for sample in movement_samples:
-                            
-                            writer.writerow([
-                                Finger_Names[selected_finger],
-                                *sample
-                            ])
-                            
-                    print(
-                        f"Movement recording saved: "
-                        f"{movement_filename}"
-                    )
-                    print(
-                        f"Frames recorded: "
-                        f"{len(movement_samples)}"
-                    )
-                    
-finally:
-    
-    cap.release()
-    cv2.destroyAllWindows()
-    hands.close()
