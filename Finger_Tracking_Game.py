@@ -109,7 +109,7 @@ COLOURS = [(90, 90, 255), (255, 170, 60), (230, 110, 200), (120, 220, 90)]  # BG
 
 MIN_CUTOFF = 1.5 #+ if laggy when slow, - if jittery
 BETA = 15.0      #+ if fast taps still lag
-PRESS_AT = 0.35  #0 = touching 1= open
+PRESS_AT = [0.35, 0.25, 0.25, 0.35]  #0 = touching 1= open
 RELEASE_AT = 0.55
 SAMPLES = 40
 WIDTH, HEIGHT, PANEL = 960, 720, 150
@@ -137,8 +137,8 @@ def update_press(active, distances, calibration):
         if scores[active] > 1 - RELEASE_AT:
             return active, None
         active = None
-    best = max(range(4), key=lambda i: scores[i])
-    if scores[best] >= 1 - PRESS_AT:
+    best = max(range(4), key=lambda i: scores[i] - (1 - PRESS_AT[i]))
+    if scores[best] >= 1 - PRESS_AT[best]:
         return best, best
     return active, None
 
@@ -147,7 +147,7 @@ def text(img, msg, x, y, scale=0.6, colour=WHITE, centre=False):
         x -= cv2.getTextSize(msg, FONT, scale, 1)[0][0] // 2 
     cv2.putText(img, msg, (x, y), FONT, scale, colour, 1, cv2.LINE_AA)
 
-def card(img, x, y, w, h, colour=DARK, alpha=0.75, radius=16):
+def card(img, x, y, w, h, colour=(60, 52, 48), alpha=0.75, radius=16):
     roi = img[y:y + h, x:x + w]
     layer = roi.copy()
     r = radius
@@ -229,6 +229,7 @@ def main():
     lost = 0
     flash_until, flash_colour = 0, WHITE
     debug = False
+    show_camera = True
     fps, last = 30.0, time.perf_counter()
     
     try:
@@ -246,7 +247,8 @@ def main():
             results = hands.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             
             canvas = np.full((HEIGHT + PANEL, WIDTH, 3), DARK, np.uint8)
-            canvas[:HEIGHT] = (cv2.resize(frame, (WIDTH, HEIGHT)) * 0.45).astype(np.uint8)
+            if show_camera:
+                canvas[:HEIGHT] = (cv2.resize(frame, (WIDTH, HEIGHT)) * 0.45).astype(np.uint8)
             
             distances = angles = None
             if results.multi_hand_landmarks:
@@ -342,7 +344,7 @@ def main():
                     for i in range(4):
                         text(canvas, f"{NAMES[i]}  D {distances[i]:.2f}  A {angles[i]:.0f}",
                              30, 185 + i * 28, 0.55, COLOURS[i])
-            hint = "R Recalibrate   D Debug   ESC Quit"
+            hint = "R: Recalibrate | V: Camera | D: Debug | ESC: Quit"
             text(canvas, hint, WIDTH // 2, HEIGHT - 16, 0.5, GREY, True)
             cv2.imshow(WINDOW, canvas)
             
@@ -353,6 +355,8 @@ def main():
                 break
             if key == ord("d"):
                 debug = not debug
+            elif key == ord("v"):
+                show_camera = not show_camera
             elif key == ord("r"):
                 steps, samples, active = calibration_steps(), [], None
                 wait_until = None
@@ -366,4 +370,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-            
