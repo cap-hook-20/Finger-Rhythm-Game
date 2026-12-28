@@ -3,6 +3,8 @@ Made by Floyd
 
 A webcam game where you touch your thumb to whichever finger lights up. It tracks in real time, and no controller is needed!
 
+<img width="951" height="641" alt="image" src="https://github.com/user-attachments/assets/3e9d420c-86f1-486c-956b-01f0d688f4ba" />
+
 The game as of the 1.0 release features:
  - An initial calibration (and ability to recalibrate) to make it work with any hand.
  - Scoring, Streaks, and Best Steak
